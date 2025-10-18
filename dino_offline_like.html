@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Dino Runner — Offline-Style</title>
+<style>
+  :root{
+    --bg: #fafafa;
+    --fg: #222;
+    --ground: #444;
+    --accent: #2e7d32;
+    --sky: #87ceeb;
+    --night: #0b1021;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,"Noto Sans TC",sans-serif;background:var(--bg);color:var(--fg)}
+  .wrap{display:grid;place-items:center;height:100%;gap:14px;padding:16px}
+  canvas{background:var(--bg);border:2px solid #ddd;border-radius:12px;max-width:100%;height:auto;image-rendering:pixelated}
+  .hud{display:flex;gap:16px;align-items:center;flex-wrap:wrap;justify-content:center}
+  .btn{border:1px solid #bbb;border-radius:8px;padding:6px 10px;cursor:pointer;user-select:none;background:#fff;box-shadow:0 1px 0 rgba(0,0,0,.05)}
+  .btn:active{transform:translateY(1px)}
+  .hint{font-size:14px;opacity:.8;text-align:center}
+  .score{font-variant-numeric:tabular-nums}
+  .toggle{display:inline-flex;align-items:center;gap:6px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <canvas id="game" width="960" height="270"></canvas>
+  <div class="hud">
+    <div class="score">分數：<span id="score">00000</span>　最佳：<span id="hi">00000</span></div>
+    <button class="btn" id="pauseBtn">⏸ 暫停</button>
+    <button class="btn" id="restartBtn">🔁 重新開始</button>
+    <label class="toggle"><input type="checkbox" id="soundCk" checked>🔊 音效</label>
+  </div>
+  <div class="hint">
+    控制：<b>空白鍵 / ↑</b> 跳、<b>↓</b> 蹲，<b>P</b> 暫停，<b>R</b> 重玩。手機：點一下跳、長按蹲。<br>
+    這是致敬版，無使用原版素材；僅以簡單圖形重現玩法。
+  </div>
+</div>
+
+<script>
+(()=>{
+  const W=960,H=270;
+  const canvas=document.getElementById('game');
+  const c=canvas.getContext('2d');
+
+  // Colors for day/night
+  const theme = {
+    day:{bg:"#fafafa", fg:"#222", ground:"#444"},
+    night:{bg:"#0b1021", fg:"#e8f0ff", ground:"#9bb0ff"}
+  };
+  let isNight=false;
+
+  // Game state
+  let t=0, last=0, dt=0, playing=true, started=false;
+  let speed=6, maxSpeed=14, accel=0.00025;
+  let gravity=0.7, jumpVel= -13, duckScale=0.6;
+  let score=0, hi= parseInt(localStorage.getItem('dinoHighScore')||"0");
+  const scoreEl=document.getElementById('score');
+  const hiEl=document.getElementById('hi');
+  hiEl.textContent=pad(hi,5);
+
+  // Ground
+  const groundY = H-40;
+  const groundSegs = [];
+  for(let x=0;x<W+200;x+=40) groundSegs.push({x, w:40, h: 3+Math.random()*2});
+
+  // Player
+  const dino = {
+    x: 80, y: groundY-50, w: 44, h: 50,
+    vy:0, onGround:true, duck:false, anim:0
+  };
+
+  // Obstacles
+  const obs=[];
+  function spawnObstacle(){
+    const r = Math.random();
+    if (r < 0.75 || score < 150) {
+      // cactus group 1-3
+      const n = 1 + (Math.random()*3|0);
+      let w = 16*n + (n-1)*4;
+      let h = 30 + (Math.random()*18|0);
+      obs.push({type:"cactus", x: W+20, y: groundY-h, w, h, passed:false});
+    } else {
+      // bird
+      const heights=[groundY-70, groundY-40, groundY-10];
+      const y = heights[(Math.random()*heights.length)|0];
+      obs.push({type:"bird", x: W+20, y, w: 42, h: 28, flap:0, passed:false});
+    }
+  }
+  let nextSpawn=0;
+
+  // Input
+  const keys={};
+  window.addEventListener('keydown',e=>{
+    if(e.repeat) return;
+    if(e.code==='Space'||e.code==='ArrowUp'){start(); jump(); e.preventDefault();}
+    else if(e.code==='ArrowDown'){start(); dino.duck=true; e.preventDefault();}
+    else if(e.code==='KeyP'){togglePause();}
+    else if(e.code==='KeyR'){restart();}
+  });
+  window.addEventListener('keyup',e=>{
+    if(e.code==='ArrowDown'){dino.duck=false;}
+  });
+
+  // Touch: tap jump; press&hold to duck
+  let touchTimer=0, touching=false;
+  canvas.addEventListener('touchstart', e=>{
+    start();
+    touching=true;
+    touchTimer = setTimeout(()=>{ dino.duck=true; }, 160);
+    e.preventDefault();
+  }, {passive:false});
+  canvas.addEventListener('touchend', e=>{
+    clearTimeout(touchTimer);
+    if(dino.duck){ dino.duck=false; }
+    else { jump(); }
+    touching=false;
+    e.preventDefault();
+  }, {passive:false});
+
+  document.getElementById('pauseBtn').onclick=()=>togglePause();
+  document.getElementById('restartBtn').onclick=()=>restart();
+
+  // Sound (beeps via WebAudio)
+  const soundCk=document.getElementById('soundCk');
+  let AC, osc;
+  function beep(freq=440, ms=80, type='square', vol=0.02){
+    if(!soundCk.checked) return;
+    AC = AC || new (window.AudioContext||window.webkitAudioContext)();
+    const o = AC.createOscillator(); const g = AC.createGain();
+    o.type=type; o.frequency.value=freq;
+    g.gain.value=vol;
+    o.connect(g).connect(AC.destination);
+    o.start();
+    o.stop(AC.currentTime + ms/1000);
+  }
+  function sndJump(){ beep(740,90,'square',0.03); }
+  function sndScore(){ beep(540,70,'square',0.025); setTimeout(()=>beep(680,70,'square',0.025),60); }
+  function sndDie(){ beep(180,220,'sawtooth',0.04); }
+
+  function start(){ if(!started){ started=true; } }
+  function togglePause(){ playing=!playing; last=performance.now(); document.getElementById('pauseBtn').textContent=playing?'⏸ 暫停':'▶️ 繼續'; }
+  function restart(){
+    score=0; speed=6; obs.length=0; nextSpawn=0; started=false; playing=true; last=performance.now();
+    dino.y=groundY-50; dino.vy=0; dino.onGround=true; dino.duck=false; isNight=false;
+    document.getElementById('pauseBtn').textContent='⏸ 暫停';
+    draw(0); // clear frame
+  }
+
+  function jump(){
+    if(!playing) return;
+    if(dino.onGround){ dino.vy = jumpVel; dino.onGround=false; sndJump(); }
+  }
+
+  function rect(a,b){ return !(a.x+a.w<=b.x || b.x+b.w<=a.x || a.y+a.h<=b.y || b.y+b.h<=a.y); }
+
+  function pad(n, len){ return String(n|0).padStart(len,'0'); }
+
+  function drawCloud(x,y){ c.fillStyle = isNight? '#b8c6ff' : '#cde8ff'; c.beginPath(); c.arc(x,y,10,0,Math.PI*2); c.arc(x+12,y+4,12,0,Math.PI*2); c.arc(x+26,y,9,0,Math.PI*2); c.fill(); }
+
+  function drawGround(dx){
+    c.fillStyle = theme[isNight?'night':'day'].ground;
+    groundSegs.forEach(s=>{
+      s.x -= dx;
+      if(s.x + s.w < 0) s.x += (W+200);
+      c.fillRect(s.x, groundY, s.w, s.h);
+      // small pebbles
+      if(Math.random()<0.02) c.fillRect(s.x+ (Math.random()*s.w|0), groundY-2, 2, 2);
+    });
+  }
+
+  function drawDino(){
+    const scale = dino.duck ? duckScale : 1;
+    const w = dino.w*scale, h = dino.h*scale;
+    const x=dino.x, y=dino.y + (dino.duck? dino.h*(1-scale) : 0);
+    c.save();
+    c.translate(x,y);
+    c.fillStyle = theme[isNight?'night':'day'].fg;
+    // body
+    c.fillRect(0,0,w,h-10);
+    // eye
+    c.fillStyle=isNight?'#fff':'#000';
+    c.fillRect(w-10,8,4,4);
+    // legs
+    c.fillStyle = theme[isNight?'night':'day'].fg;
+    if(dino.onGround){
+      const step = ((t/120)|0)%2;
+      if(step===0){ c.fillRect(6,h-10,12,10); c.fillRect(w-18,h-10,12,10); }
+      else { c.fillRect(10,h-10,12,10); c.fillRect(w-24,h-10,12,10); }
+    }else{
+      c.fillRect(8,h-10,12,10);
+    }
+    // tail
+    c.fillRect(-8,10,8,6);
+    c.restore();
+  }
+
+  function drawCactus(o){
+    c.fillStyle = theme[isNight?'night':'day'].fg;
+    // simple column cactus with arms
+    c.fillRect(o.x+o.w/2-6, o.y, 12, o.h);
+    c.fillRect(o.x+o.w/2-16, o.y+10, 10, 6);
+    c.fillRect(o.x+o.w/2+6,  o.y+22, 10, 6);
+  }
+  function drawBird(o){
+    c.fillStyle = theme[isNight?'night':'day'].fg;
+    const flap = ((t/120)|0)%2;
+    c.fillRect(o.x, o.y+10, o.w, 6); // body
+    if(flap===0){ c.fillRect(o.x+4,o.y,12,10); c.fillRect(o.x+o.w-16,o.y,12,10); }
+    else { c.fillRect(o.x+4,o.y+12,12,10); c.fillRect(o.x+o.w-16,o.y+12,12,10); }
+  }
+
+  function update(ts){
+    if(!last) last=ts;
+    dt = ts-last; last=ts; t += dt;
+    if(!playing || !started){ draw(0); requestAnimationFrame(update); return; }
+
+    // day/night swap every ~700 score
+    if(score>0 && (score/700|0)%2===1) isNight=true; else isNight=false;
+    document.body.style.background = theme[isNight?'night':'day'].bg;
+
+    // spawn
+    nextSpawn -= dt;
+    if(nextSpawn<=0){
+      spawnObstacle();
+      const gapMin = Math.max(600 - speed*30, 280);
+      const gapMax = gapMin + 260;
+      nextSpawn = gapMin + Math.random()*(gapMax-gapMin);
+    }
+
+    // dino physics
+    dino.vy += gravity;
+    dino.y += dino.vy;
+    if(dino.y >= groundY - dino.h){
+      dino.y = groundY - dino.h;
+      dino.vy = 0;
+      dino.onGround = true;
+    }else{
+      dino.onGround = false;
+    }
+
+    // move obstacles
+    for(let i=obs.length-1;i>=0;i--){
+      const o=obs[i];
+      o.x -= speed;
+      if(o.x + o.w < 0) obs.splice(i,1);
+      // score for passing
+      if(!o.passed && o.x + o.w < dino.x){
+        o.passed = true;
+        score += 1;
+        if(score % 100 === 0) sndScore();
+      }
+      // collision
+      const a = {x:dino.x, y:dino.y, w:dino.w*(dino.duck?duckScale:1), h:dino.h*(dino.duck?duckScale:1)};
+      const b = {x:o.x, y:o.y, w:o.w, h:o.h};
+      if(o.type==='bird'){ b.y=o.y; b.h=o.h; }
+      // shrink bbox slightly for fairness
+      a.x+=4;a.y+=4;a.w-=8;a.h-=6;
+      b.x+=2;b.y+=2;b.w-=4;b.h-=4;
+      if(rect(a,b)){
+        playing=false;
+        sndDie();
+      }
+    }
+
+    // speed up slowly
+    speed = Math.min(maxSpeed, speed + accel*dt);
+
+    // draw
+    draw(speed);
+    requestAnimationFrame(update);
+  }
+
+  function draw(dx){
+    const th = theme[isNight?'night':'day'];
+    c.fillStyle = th.bg; c.fillRect(0,0,W,H);
+
+    // sky deco
+    for(let i=0;i<3;i++){ drawCloud(((t*0.02+i*260)% (W+260))-130, 40+i*18); }
+
+    // ground line
+    c.fillStyle = th.ground; c.fillRect(0,groundY+12,W,2);
+    drawGround(dx);
+
+    // obstacles
+    obs.forEach(o=>{
+      if(o.type==='cactus') drawCactus(o);
+      else drawBird(o);
+    });
+
+    drawDino();
+
+    // score
+    scoreEl.textContent = pad(score,5);
+    hi = Math.max(hi, score); hiEl.textContent = pad(hi,5);
+    localStorage.setItem('dinoHighScore', hi);
+
+    if(!playing){
+      c.fillStyle = isNight? '#fff':'#000';
+      c.font = 'bold 28px system-ui,Segoe UI,Arial';
+      c.textAlign='center';
+      c.fillText('GAME OVER  —  按 R 重新、P 暫停/繼續', W/2, H/2-10);
+    }
+  }
+
+  requestAnimationFrame(update);
+})();
+</script>
+</body>
+</html>
